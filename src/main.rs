@@ -9,7 +9,7 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     if !config.google_configured() {
         tracing::warn!(
-            "GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET not set: Google sign-in is disabled"
+            "GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET not set: email/password member login is active, while Google sign-in is disabled until configured"
         );
     }
     if config.dev_login {
@@ -34,6 +34,7 @@ async fn main() -> anyhow::Result<()> {
         questions: Arc::new(questions),
         http: reqwest::Client::builder()
             .user_agent("pattern-wise-questions")
+            .timeout(std::time::Duration::from_secs(15))
             .build()?,
     };
 

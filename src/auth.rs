@@ -1,9 +1,13 @@
-//! Google sign-in (OAuth 2.0 authorization code flow with PKCE) and
-//! cookie sessions backed by SQLite.
+//! Authentication: email/password member accounts, Google sign-in
+//! (OAuth 2.0 authorization code flow with PKCE), and SQLite-backed sessions.
 
 use crate::AppState;
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
+};
 use axum::{
-    extract::{FromRequestParts, Query, State},
+    extract::{Form, FromRequestParts, Query, State},
     http::{StatusCode, request::Parts},
     response::{IntoResponse, Redirect, Response},
 };
@@ -16,6 +20,9 @@ use std::convert::Infallible;
 const SESSION_COOKIE: &str = "sid";
 const FLOW_COOKIE: &str = "oauth_flow";
 const SESSION_DAYS: i64 = 30;
+const MIN_PASSWORD_LEN: usize = 8;
+const MAX_PASSWORD_LEN: usize = 128;
+const MAX_NAME_CHARS: usize = 80;
 
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -79,6 +86,69 @@ fn hash(value: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(value.as_bytes()))
 }
 
+async fn hash_password(password: String) -> anyhow::Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|h| h.to_string())
+            .map_err(|e| anyhow::anyhow!("password hashing failed: {e}"))
+    })
+    .await?
+}
+
+async fn verify_password(password: String, hash: String) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let Ok(parsed) = PasswordHash::new(&hash) else {
+            return false;
+        };
+        Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn normalize_email(raw: &str) -> Result<String, &'static str> {
+    let email = raw.trim().to_lowercase();
+    if email.is_empty() || email.len() > 254 || email.chars().any(char::is_whitespace) {
+        return Err("Enter a valid email address.");
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return Err("Enter a valid email address.");
+    };
+    if local.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain.split('.').any(str::is_empty)
+    {
+        return Err("Enter a valid email address.");
+    }
+    Ok(email)
+}
+
+fn normalize_name(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_NAME_CHARS {
+        return Err("Display name must be at most 80 characters.");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn validate_password(password: &str) -> Result<(), &'static str> {
+    if password.len() < MIN_PASSWORD_LEN {
+        return Err("Password must be at least 8 characters.");
+    }
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err("Password must be at most 128 characters.");
+    }
+    Ok(())
+}
+
 fn cookie(
     state: &AppState,
     name: &'static str,
@@ -101,6 +171,199 @@ fn time_duration(secs: i64) -> time::Duration {
 
 fn error_page(status: StatusCode, msg: &str) -> Response {
     (status, crate::views::message_page("Sign-in problem", msg)).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct LoginForm {
+    email: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+pub struct RegisterForm {
+    #[serde(default)]
+    name: String,
+    email: String,
+    password: String,
+}
+
+pub async fn login_page(State(state): State<AppState>, MaybeUser(user): MaybeUser) -> Response {
+    if user.is_some() {
+        return Redirect::to("/").into_response();
+    }
+    crate::views::login_page(&state, "", None).into_response()
+}
+
+pub async fn login_submit(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    let email = form.email.trim().to_lowercase();
+    let invalid_msg = if state.config.google_configured() {
+        "Invalid email or password. If you originally signed up with Google, use \"Sign in with Google\" above."
+    } else {
+        "Invalid email or password."
+    };
+
+    if email.is_empty() || form.password.is_empty() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            crate::views::login_page(&state, &email, Some(invalid_msg)),
+        )
+            .into_response();
+    }
+
+    let row = sqlx::query_as::<_, (i64, Option<String>)>(
+        "SELECT id, password_hash FROM users WHERE email = ?",
+    )
+    .bind(&email)
+    .fetch_optional(&state.db)
+    .await;
+
+    let (user_id, password_hash) = match row {
+        Ok(Some((id, Some(hash)))) => (id, hash),
+        Ok(_) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                crate::views::login_page(&state, &email, Some(invalid_msg)),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            tracing::error!("member lookup failed: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::views::login_page(
+                    &state,
+                    &email,
+                    Some("Something went wrong. Please try again."),
+                ),
+            )
+                .into_response();
+        }
+    };
+
+    if !verify_password(form.password, password_hash).await {
+        return (
+            StatusCode::UNAUTHORIZED,
+            crate::views::login_page(&state, &email, Some(invalid_msg)),
+        )
+            .into_response();
+    }
+
+    if let Err(e) = sqlx::query("UPDATE users SET last_login_at = ? WHERE id = ?")
+        .bind(now())
+        .bind(user_id)
+        .execute(&state.db)
+        .await
+    {
+        tracing::warn!("updating last_login_at failed: {e}");
+    }
+
+    start_session(&state, jar, user_id).await
+}
+
+pub async fn register_page(State(state): State<AppState>, MaybeUser(user): MaybeUser) -> Response {
+    if user.is_some() {
+        return Redirect::to("/").into_response();
+    }
+    crate::views::register_page(&state, "", "", None).into_response()
+}
+
+pub async fn register_submit(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Form(form): Form<RegisterForm>,
+) -> Response {
+    let trimmed_name = form.name.trim().to_string();
+    let trimmed_email = form.email.trim().to_lowercase();
+
+    let name = match normalize_name(&form.name) {
+        Ok(n) => n,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                crate::views::register_page(&state, &trimmed_name, &trimmed_email, Some(msg)),
+            )
+                .into_response();
+        }
+    };
+    let email = match normalize_email(&form.email) {
+        Ok(e) => e,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                crate::views::register_page(&state, &trimmed_name, &trimmed_email, Some(msg)),
+            )
+                .into_response();
+        }
+    };
+    if let Err(msg) = validate_password(&form.password) {
+        return (
+            StatusCode::BAD_REQUEST,
+            crate::views::register_page(&state, &trimmed_name, &email, Some(msg)),
+        )
+            .into_response();
+    }
+
+    let password_hash = match hash_password(form.password).await {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::error!("hashing password failed: {e:#}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::views::register_page(
+                    &state,
+                    &trimmed_name,
+                    &email,
+                    Some("Couldn't create your account. Please try again."),
+                ),
+            )
+                .into_response();
+        }
+    };
+
+    let ts = now();
+    let inserted = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO users (email, password_hash, name, created_at, last_login_at)
+         VALUES (?, ?, ?, ?, ?)
+         RETURNING id",
+    )
+    .bind(&email)
+    .bind(&password_hash)
+    .bind(&name)
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&state.db)
+    .await;
+
+    match inserted {
+        Ok(user_id) => start_session(&state, jar, user_id).await,
+        Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => (
+            StatusCode::CONFLICT,
+            crate::views::register_page(
+                &state,
+                &trimmed_name,
+                &email,
+                Some("An account with that email already exists. Try signing in instead."),
+            ),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!("creating member failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::views::register_page(
+                    &state,
+                    &trimmed_name,
+                    &email,
+                    Some("Couldn't save your account. Please try again."),
+                ),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Step 1: send the browser to Google's consent screen.
@@ -172,6 +435,17 @@ pub async fn google_callback(
     let flow = jar.get(FLOW_COOKIE).map(|c| c.value().to_owned());
     let jar = jar.remove(Cookie::build(FLOW_COOKIE).path("/auth"));
 
+    if !state.config.google_configured() {
+        return (
+            jar,
+            error_page(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Google sign-in isn't set up on this server yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET (see the README).",
+            ),
+        )
+            .into_response();
+    }
+
     if let Some(err) = params.error {
         let msg = if err == "access_denied" {
             "You cancelled Google sign-in."
@@ -213,7 +487,7 @@ pub async fn google_callback(
 
     match exchange_and_fetch(&state, &code, verifier).await {
         Ok(google_user) if google_user.email_verified => {
-            match upsert_user(&state, &google_user).await {
+            match upsert_google_user(&state, &google_user).await {
                 Ok(user_id) => start_session(&state, jar, user_id).await,
                 Err(e) => {
                     tracing::error!("saving user failed: {e}");
@@ -256,7 +530,7 @@ async fn exchange_and_fetch(
     verifier: &str,
 ) -> anyhow::Result<GoogleUser> {
     let cfg = &state.config;
-    let token: TokenResponse = state
+    let token_resp = state
         .http
         .post(GOOGLE_TOKEN_URL)
         .form(&[
@@ -274,35 +548,91 @@ async fn exchange_and_fetch(
             ("code_verifier", verifier),
         ])
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
-    let user = state
+    if !token_resp.status().is_success() {
+        let status = token_resp.status();
+        let body = token_resp.text().await.unwrap_or_default();
+        anyhow::bail!("token endpoint returned {status}: {body}");
+    }
+    let token: TokenResponse = token_resp.json().await?;
+
+    let user_resp = state
         .http
         .get(GOOGLE_USERINFO_URL)
         .bearer_auth(token.access_token)
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    if !user_resp.status().is_success() {
+        let status = user_resp.status();
+        let body = user_resp.text().await.unwrap_or_default();
+        anyhow::bail!("userinfo endpoint returned {status}: {body}");
+    }
+    let user: GoogleUser = user_resp.json().await?;
     Ok(user)
 }
 
-async fn upsert_user(state: &AppState, u: &GoogleUser) -> sqlx::Result<i64> {
-    sqlx::query_scalar(
-        "INSERT INTO users (google_sub, email, name, picture, created_at) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(google_sub) DO UPDATE SET email = excluded.email, name = excluded.name, picture = excluded.picture
+async fn upsert_google_user(state: &AppState, u: &GoogleUser) -> sqlx::Result<i64> {
+    let mut tx = state.db.begin().await?;
+    let email = u.email.trim().to_lowercase();
+    let ts = now();
+
+    if let Some(id) = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE google_sub = ?")
+        .bind(&u.sub)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        sqlx::query(
+            "UPDATE users
+             SET email = ?, name = COALESCE(?, name), picture = COALESCE(?, picture), last_login_at = ?
+             WHERE id = ?",
+        )
+        .bind(&email)
+        .bind(&u.name)
+        .bind(&u.picture)
+        .bind(ts)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(id);
+    }
+
+    if let Some(id) = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE email = ?")
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        sqlx::query(
+            "UPDATE users
+             SET google_sub = ?, name = COALESCE(name, ?), picture = COALESCE(picture, ?), last_login_at = ?
+             WHERE id = ?",
+        )
+        .bind(&u.sub)
+        .bind(&u.name)
+        .bind(&u.picture)
+        .bind(ts)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(id);
+    }
+
+    let id = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO users (google_sub, email, name, picture, created_at, last_login_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          RETURNING id",
     )
     .bind(&u.sub)
-    .bind(&u.email)
+    .bind(&email)
     .bind(&u.name)
     .bind(&u.picture)
-    .bind(now())
-    .fetch_one(&state.db)
-    .await
+    .bind(ts)
+    .bind(ts)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
 }
 
 async fn start_session(state: &AppState, jar: CookieJar, user_id: i64) -> Response {
@@ -346,7 +676,7 @@ pub async fn dev_login(State(state): State<AppState>, jar: CookieJar) -> Respons
         name: Some("Dev User".into()),
         picture: None,
     };
-    match upsert_user(&state, &dev).await {
+    match upsert_google_user(&state, &dev).await {
         Ok(id) => start_session(&state, jar, id).await,
         Err(e) => error_page(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -364,4 +694,88 @@ pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> Response {
         Redirect::to("/"),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, connect_db, data::Questions};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn google_sign_in_links_existing_member_by_verified_email() {
+        let db = connect_db("sqlite::memory:").await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            config: Arc::new(Config {
+                google_client_id: Some("cid".into()),
+                google_client_secret: Some("csec".into()),
+                base_url: "http://localhost:3000".into(),
+                cookie_secure: false,
+                default_tz: chrono_tz::Asia::Kolkata,
+                dev_login: false,
+            }),
+            questions: Arc::new(Questions::load().unwrap()),
+            http: reqwest::Client::new(),
+        };
+
+        let ts = now();
+        let member_id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO users (email, password_hash, name, created_at, last_login_at)
+             VALUES (?, ?, ?, ?, ?)
+             RETURNING id",
+        )
+        .bind("member@example.com")
+        .bind("dummy-hash")
+        .bind("Member Name")
+        .bind(ts)
+        .bind(ts)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO solves (user_id, question_id, solved_at, solved_on)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(member_id)
+        .bind("two-pointers--triplet-sum-to-zero")
+        .bind(ts)
+        .bind("2026-12-16")
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let linked_id = upsert_google_user(
+            &state,
+            &GoogleUser {
+                sub: "google-sub-123".into(),
+                email: "Member@Example.com".into(),
+                email_verified: true,
+                name: Some("Google Name".into()),
+                picture: Some("https://example.com/pic.png".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(linked_id, member_id);
+
+        let (sub, name, pic): (Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT google_sub, name, picture FROM users WHERE id = ?")
+                .bind(member_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(sub.as_deref(), Some("google-sub-123"));
+        assert_eq!(name.as_deref(), Some("Member Name"));
+        assert_eq!(pic.as_deref(), Some("https://example.com/pic.png"));
+
+        let solve_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM solves WHERE user_id = ?")
+            .bind(member_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(solve_count, 1);
+    }
 }
