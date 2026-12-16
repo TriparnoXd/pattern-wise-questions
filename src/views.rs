@@ -71,10 +71,94 @@ fn sign_in_buttons(state: &AppState) -> Html {
         @if state.config.google_configured() {
             a.button.google href="/auth/google/login" { (google_icon()) "Sign in with Google" }
         }
+        a.button href="/login" { "Sign in" }
+        a.button.primary href="/register" { "Create account" }
         @if state.config.dev_login {
             form method="post" action="/auth/dev-login" { button.button.secondary type="submit" { "Dev login" } }
         }
     }
+}
+
+pub fn login_page(state: &AppState, email: &str, error: Option<&str>) -> Html {
+    layout(
+        "Sign in — Pattern-wise Questions",
+        html! {},
+        html! {
+            section.card.auth-card {
+                h1 { "Sign in" }
+                p.auth-subtitle { "Sign in to track your solved questions and daily streak." }
+                @if state.config.google_configured() {
+                    a.button.google.full href="/auth/google/login" { (google_icon()) "Sign in with Google" }
+                    div.auth-divider { span { "or" } }
+                }
+                @if let Some(err) = error {
+                    div.form-error role="alert" { (err) }
+                }
+                form.auth-form method="post" action="/login" {
+                    div.field {
+                        label for="login-email" { "Email" }
+                        input id="login-email" type="email" name="email" value=(email) autocomplete="email" required autofocus;
+                    }
+                    div.field {
+                        label for="login-password" { "Password" }
+                        input id="login-password" type="password" name="password" autocomplete="current-password" required;
+                    }
+                    button.button.primary.full type="submit" { "Sign in" }
+                }
+                @if state.config.dev_login {
+                    form.auth-dev method="post" action="/auth/dev-login" {
+                        button.button.secondary.full type="submit" { "Dev login" }
+                    }
+                }
+                p.auth-switch {
+                    "New here? "
+                    a href="/register" { "Create an account" }
+                }
+            }
+        },
+    )
+}
+
+pub fn register_page(state: &AppState, name: &str, email: &str, error: Option<&str>) -> Html {
+    layout(
+        "Create account — Pattern-wise Questions",
+        html! {},
+        html! {
+            section.card.auth-card {
+                h1 { "Create your account" }
+                p.auth-subtitle { "Save your solved questions, per-pattern progress, and daily streak." }
+                @if state.config.google_configured() {
+                    a.button.google.full href="/auth/google/login" { (google_icon()) "Continue with Google" }
+                    div.auth-divider { span { "or" } }
+                }
+                @if let Some(err) = error {
+                    div.form-error role="alert" { (err) }
+                }
+                form.auth-form method="post" action="/register" {
+                    div.field {
+                        label for="reg-name" {
+                            "Display name "
+                            span.muted { "(optional)" }
+                        }
+                        input id="reg-name" type="text" name="name" value=(name) maxlength="80" autocomplete="name" placeholder="Alex";
+                    }
+                    div.field {
+                        label for="reg-email" { "Email" }
+                        input id="reg-email" type="email" name="email" value=(email) autocomplete="email" required;
+                    }
+                    div.field {
+                        label for="reg-password" { "Password" }
+                        input id="reg-password" type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="At least 8 characters" required;
+                    }
+                    button.button.primary.full type="submit" { "Create account" }
+                }
+                p.auth-switch {
+                    "Already a member? "
+                    a href="/login" { "Sign in" }
+                }
+            }
+        },
+    )
 }
 
 fn google_icon() -> Html {
@@ -90,9 +174,6 @@ pub fn page(state: &AppState, p: &Progress, filter: &Filter) -> Html {
                 p { (state.questions.total()) " questions across " (state.questions.catalog.patterns.len())
                     " patterns, each with direct links. Sign in to tick off what you've solved, see your progress per pattern and keep a daily streak." }
                 div.welcome-actions { (sign_in_buttons(state)) }
-                @if !state.config.google_configured() && !state.config.dev_login {
-                    p.muted { "Google sign-in isn't configured on this server yet. See the README." }
-                }
             },
         }
         (filter_bar(p, filter))
@@ -226,7 +307,7 @@ pub fn question_row(q: &Question, p: &Progress) -> Html {
                     span.visually-hidden { (if solved { "Solved" } else { "Not solved" }) }
                 }
             } @else {
-                a.check.locked href="/auth/google/login" title="Sign in to track" { span.visually-hidden { "Sign in to track" } }
+                a.check.locked href="/login" title="Sign in to track" { span.visually-hidden { "Sign in to track" } }
             }
             div.q-main {
                 @match q.links.first() {

@@ -187,7 +187,7 @@ pub async fn toggle(
         // Ask HTMX to do a full redirect to the sign-in page.
         return (
             StatusCode::UNAUTHORIZED,
-            [("HX-Redirect", "/auth/google/login")],
+            [("HX-Redirect", "/login")],
             "Sign in first",
         )
             .into_response();
@@ -201,26 +201,35 @@ pub async fn toggle(
     };
 
     let today = today_in(user_tz(&state, &jar));
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return server_error(e),
+    };
     let deleted = sqlx::query("DELETE FROM solves WHERE user_id = ? AND question_id = ?")
         .bind(user.id)
         .bind(&id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await;
     match deleted {
         Ok(r) if r.rows_affected() == 0 => {
-            let inserted = sqlx::query("INSERT INTO solves (user_id, question_id, solved_at, solved_on) VALUES (?, ?, ?, ?)")
-                .bind(user.id)
-                .bind(&id)
-                .bind(now())
-                .bind(today.format("%Y-%m-%d").to_string())
-                .execute(&state.db)
-                .await;
+            let inserted = sqlx::query(
+                "INSERT OR IGNORE INTO solves (user_id, question_id, solved_at, solved_on) VALUES (?, ?, ?, ?)",
+            )
+            .bind(user.id)
+            .bind(&id)
+            .bind(now())
+            .bind(today.format("%Y-%m-%d").to_string())
+            .execute(&mut *tx)
+            .await;
             if let Err(e) = inserted {
                 return server_error(e);
             }
         }
         Ok(_) => {}
         Err(e) => return server_error(e),
+    }
+    if let Err(e) = tx.commit().await {
+        return server_error(e);
     }
 
     match load_progress(&state, Some(user), today).await {
