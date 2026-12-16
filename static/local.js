@@ -11,33 +11,21 @@
   var FILE_NAME = "pattern-progress.json";
   var HEATMAP_DAYS = 84;
   var DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-  var catalogEl = document.getElementById("pwq-catalog");
-  if (!catalogEl) return;
-  var catalog = JSON.parse(catalogEl.textContent);
-  var known = new Set();
-  var total = 0;
-  catalog.patterns.forEach(function (p) {
-    p.questions.forEach(function (id) { known.add(id); });
-    total += p.questions.length;
-  });
-
-  var canPick = typeof window.showSaveFilePicker === "function" &&
-    typeof window.showOpenFilePicker === "function";
-  var fileTypes = [{ description: "Progress file", accept: { "application/json": [".json"] } }];
-
-  var solved = readLocal();
-  var fileHandle = null;
+  var known = null;
 
   // ---- dates -------------------------------------------------------------
 
   function dayString(d) {
-    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" +
+    return String(d.getFullYear()).padStart(4, "0") + "-" +
+      String(d.getMonth() + 1).padStart(2, "0") + "-" +
       String(d.getDate()).padStart(2, "0");
   }
   function parseDay(s) {
     var parts = s.split("-").map(Number);
     return new Date(parts[0], parts[1] - 1, parts[2]);
+  }
+  function isValidDay(s) {
+    return DATE_RE.test(s) && dayString(parseDay(s)) === s;
   }
   function addDays(d, n) {
     var c = new Date(d.getFullYear(), d.getMonth(), d.getDate());
@@ -70,15 +58,60 @@
   // ---- storage -----------------------------------------------------------
 
   // Keep only known question ids with a valid date, so a bad file can't break the page.
-  function clean(map) {
+  function clean(map, knownSet) {
     var out = {};
-    if (!map || typeof map !== "object") return out;
+    if (!map || typeof map !== "object" || Array.isArray(map)) return out;
+    var activeKnown = knownSet === undefined ? known : knownSet;
     Object.keys(map).forEach(function (id) {
       var day = map[id];
-      if (known.has(id) && typeof day === "string" && DATE_RE.test(day)) out[id] = day;
+      if (!id || (activeKnown && !activeKnown.has(id))) return;
+      if (typeof day === "string" && isValidDay(day)) out[id] = day;
     });
     return out;
   }
+
+  // Returns the solved map from a progress file, or null if it isn't one.
+  function parseFile(text, knownSet) {
+    try {
+      var data = JSON.parse(text);
+      if (
+        !data ||
+        typeof data !== "object" ||
+        Array.isArray(data) ||
+        !data.solved ||
+        typeof data.solved !== "object" ||
+        Array.isArray(data.solved)
+      ) {
+        return null;
+      }
+      return clean(data.solved, knownSet);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // For tests in Node.
+  if (typeof module !== "undefined") module.exports = { streaks: streaks, parseFile: parseFile };
+
+  if (typeof document === "undefined") return;
+  var catalogEl = document.getElementById("pwq-catalog");
+  if (!catalogEl) return;
+  var catalog = JSON.parse(catalogEl.textContent);
+  known = new Set();
+  var total = 0;
+  catalog.patterns.forEach(function (p) {
+    p.questions.forEach(function (id) { known.add(id); });
+    total += p.questions.length;
+  });
+
+  var canPick = typeof window.showSaveFilePicker === "function" &&
+    typeof window.showOpenFilePicker === "function";
+  var fileTypes = [{ description: "Progress file", accept: { "application/json": [".json"] } }];
+
+  var solved = readLocal();
+  var fileHandle = null;
+  var writing = false;
+  var writeQueued = false;
 
   function readLocal() {
     try {
@@ -104,17 +137,6 @@
       saved_at: new Date().toISOString(),
       solved: solved,
     }, null, 2);
-  }
-
-  // Returns the solved map from a progress file, or null if it isn't one.
-  function parseFile(text) {
-    try {
-      var data = JSON.parse(text);
-      if (!data || typeof data !== "object" || typeof data.solved !== "object") return null;
-      return clean(data.solved);
-    } catch (e) {
-      return null;
-    }
   }
 
   // A tiny IndexedDB store so Chrome and Edge remember which file to reconnect to.
@@ -144,14 +166,27 @@
 
   async function writeFile() {
     if (!fileHandle) return;
+    if (writing) {
+      writeQueued = true;
+      return;
+    }
+    writing = true;
     try {
-      var w = await fileHandle.createWritable();
-      await w.write(fileText());
-      await w.close();
-      setStatus("Saved in this browser and in " + fileHandle.name + ".");
+      do {
+        writeQueued = false;
+        var handle = fileHandle;
+        if (!handle) break;
+        var w = await handle.createWritable();
+        await w.write(fileText());
+        await w.close();
+        setStatus("Saved in this browser and in " + handle.name + ".");
+      } while (writeQueued && fileHandle);
     } catch (e) {
       fileHandle = null;
+      writeQueued = false;
       setStatus("Couldn't write to your progress file. Press Save progress file to pick it again.");
+    } finally {
+      writing = false;
     }
   }
 
@@ -337,16 +372,24 @@
     } catch (e) {
       return; // picker closed
     }
-    var file = await picked.getFile();
-    if (loadFrom(await file.text(), file.name)) {
-      fileHandle = picked;
-      await rememberHandle(picked);
-      if (reconnectBtn) reconnectBtn.hidden = true;
+    var file, text;
+    try {
+      file = await picked.getFile();
+      text = await file.text();
+    } catch (e) {
+      setStatus("Couldn't read " + picked.name + ".");
+      return;
+    }
+    if (loadFrom(text, file.name)) {
       // Ask for write access now, while the click still counts, so later ticks save to the file.
       try {
         if ((await picked.requestPermission({ mode: "readwrite" })) === "granted") {
-          setStatus("Loaded " + Object.keys(solved).length + " solved questions from " + file.name +
-            ". New ticks save to it too.");
+          fileHandle = picked;
+          await rememberHandle(picked);
+          if (reconnectBtn) reconnectBtn.hidden = true;
+          var n = Object.keys(solved).length;
+          setStatus("Loaded " + n + (n === 1 ? " solved question" : " solved questions") +
+            " from " + file.name + ". New ticks save to it too.");
         } else {
           fileHandle = null;
         }
@@ -420,7 +463,4 @@
     setStatus("Ticks are kept in this browser. Press Save progress file to download a copy, and Open progress file to load one back.");
   }
   render();
-
-  // For tests in Node.
-  if (typeof module !== "undefined") module.exports = { streaks: streaks, parseFile: parseFile };
 })();
