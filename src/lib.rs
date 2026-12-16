@@ -150,6 +150,7 @@ pub fn app(state: AppState) -> Router {
         .route("/logout", post(auth::logout))
         .route("/static/style.css", get(stylesheet))
         .route("/static/htmx.min.js", get(htmx_js))
+        .route("/static/local.js", get(local_js))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)
 }
@@ -171,5 +172,15 @@ async fn htmx_js() -> impl IntoResponse {
             (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         include_str!("../static/htmx.min.js"),
+    )
+}
+
+async fn local_js() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        include_str!("../static/local.js"),
     )
 }

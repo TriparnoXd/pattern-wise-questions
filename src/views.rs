@@ -85,15 +85,7 @@ pub fn page(state: &AppState, p: &Progress, filter: &Filter) -> Html {
     let body = html! {
         @match &p.stats {
             Some(stats) => (stats_panel(stats, false)),
-            None => section.card.welcome {
-                h1 { "Practice DSA pattern by pattern" }
-                p { (state.questions.total()) " questions across " (state.questions.catalog.patterns.len())
-                    " patterns, each with direct links. Sign in to tick off what you've solved, see your progress per pattern and keep a daily streak." }
-                div.welcome-actions { (sign_in_buttons(state)) }
-                @if !state.config.google_configured() && !state.config.dev_login {
-                    p.muted { "Google sign-in isn't configured on this server yet. See the README." }
-                }
-            },
+            None => (local_panel(state)),
         }
         (filter_bar(p, filter))
         div id="patterns" { (pattern_list(state, p, filter)) }
@@ -102,8 +94,83 @@ pub fn page(state: &AppState, p: &Progress, filter: &Filter) -> Html {
             a href=(state.questions.catalog.source) target="_blank" rel="noopener" { "DSA patterns cheat sheet" }
             "."
         }
+        @if p.user.is_none() {
+            script type="application/json" id="pwq-catalog" {
+                (Html::from_already_escaped(catalog_json(state)))
+            }
+            script src=(LOCAL_JS) defer {}
+        }
     };
     layout("Pattern-wise Questions", user_area(state, p), body)
+}
+
+/// Script that keeps progress on the visitor's own computer when they are not
+/// signed in: in the browser's storage, and optionally in a file they choose.
+const LOCAL_JS: &str = "/static/local.js";
+
+/// Pattern ids and their question ids, for the local tracker's counts.
+fn catalog_json(state: &AppState) -> String {
+    let patterns: Vec<serde_json::Value> = state
+        .questions
+        .catalog
+        .patterns
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "questions": p.questions.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    // Ids are plain slugs, but escape "<" anyway so the JSON can never end the script tag.
+    serde_json::json!({ "patterns": patterns })
+        .to_string()
+        .replace('<', "\\u003c")
+}
+
+/// Stats and the progress-file controls for visitors who are not signed in.
+/// local.js fills in the numbers from the progress saved on their computer.
+fn local_panel(state: &AppState) -> Html {
+    let total = state.questions.total();
+    html! {
+        section.stats id="stats" data-local="true" {
+            div.card.stat {
+                div.stat-label { "Solved" }
+                div.stat-value { span id="ls-solved" { "0" } span.stat-of { " / " (total) } }
+                (bar_with_id("ls-bar", 0, total))
+                div.stat-hint id="ls-pct" { "0% of the sheet" }
+            }
+            div.card.stat.streak id="ls-streak-card" {
+                div.stat-label { "Current streak" }
+                div.stat-value { span id="ls-current" { "0" } span.stat-of id="ls-current-unit" { " days" } }
+                div.stat-hint id="ls-streak-hint" { "Solve a question to start a streak." }
+            }
+            div.card.stat {
+                div.stat-label { "Longest streak" }
+                div.stat-value { span id="ls-longest" { "0" } span.stat-of id="ls-longest-unit" { " days" } }
+                div.stat-hint { "Best run so far" }
+            }
+            div.card.stat.heatmap-card {
+                div.stat-label { "Last 12 weeks" }
+                div.heatmap id="ls-heatmap" {}
+            }
+        }
+        section.card.progress-file id="progress-file" {
+            div.pf-text {
+                h2 { "Your progress is saved on this computer" }
+                p.muted id="pf-status" {
+                    "Ticks are kept in this browser. Save a progress file to keep a copy you can load back any time."
+                }
+            }
+            div.pf-actions {
+                button.button.secondary type="button" id="pf-reconnect" hidden { "Reconnect progress file" }
+                button.button type="button" id="pf-save" { "Save progress file" }
+                button.button type="button" id="pf-open" { "Open progress file" }
+                input type="file" id="pf-input" accept=".json,application/json" hidden;
+            }
+            noscript { p.muted { "Turn on JavaScript to tick off questions without signing in." } }
+        }
+    }
 }
 
 fn filter_bar(p: &Progress, filter: &Filter) -> Html {
@@ -168,24 +235,28 @@ pub fn pattern_progress(state: &AppState, p: &Progress, idx: usize, oob: bool) -
     let solved = p.pattern_solved(state, idx);
     html! {
         div.pp id={"pp-" (pattern.id)} hx-swap-oob=[oob.then_some("true")] {
-            @if p.user.is_some() {
-                span.pp-count { (solved) " / " (total) }
-                (bar(solved, total))
-            } @else {
-                span.pp-count { (total) " questions" }
-            }
+            span.pp-count { (solved) " / " (total) }
+            (bar(solved, total))
         }
     }
 }
 
 fn bar(done: usize, total: usize) -> Html {
+    bar_inner(None, done, total)
+}
+
+fn bar_with_id(id: &str, done: usize, total: usize) -> Html {
+    bar_inner(Some(id), done, total)
+}
+
+fn bar_inner(id: Option<&str>, done: usize, total: usize) -> Html {
     let pct = if total == 0 {
         0.0
     } else {
         done as f64 * 100.0 / total as f64
     };
     html! {
-        div.bar role="progressbar" aria-valuemin="0" aria-valuemax=(total) aria-valuenow=(done) {
+        div.bar id=[id] role="progressbar" aria-valuemin="0" aria-valuemax=(total) aria-valuenow=(done) {
             div.fill.complete[done == total && total > 0] style={ "width:" (format!("{pct:.1}")) "%" } {}
         }
     }
@@ -226,7 +297,9 @@ pub fn question_row(q: &Question, p: &Progress) -> Html {
                     span.visually-hidden { (if solved { "Solved" } else { "Not solved" }) }
                 }
             } @else {
-                a.check.locked href="/auth/google/login" title="Sign in to track" { span.visually-hidden { "Sign in to track" } }
+                button.check.local type="button" data-qid=(q.id) aria-pressed="false" title="Mark as solved" {
+                    span.visually-hidden { "Not solved" }
+                }
             }
             div.q-main {
                 @match q.links.first() {

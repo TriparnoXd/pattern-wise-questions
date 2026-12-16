@@ -91,6 +91,34 @@ async fn anonymous_index_lists_all_questions() {
     assert!(body.contains("https://leetcode.com/problems/3sum/"));
     assert_eq!(body.matches("class=\"q-row").count(), 190);
     assert!(!body.contains("Dev login"));
+    // Without sign-in, ticks are kept on the visitor's device by local.js.
+    assert_eq!(body.matches("class=\"check local\"").count(), 190);
+    assert!(body.contains("id=\"pwq-catalog\""));
+    assert!(body.contains("/static/local.js"));
+    assert!(body.contains("Save progress file"));
+}
+
+#[tokio::test]
+async fn local_tracker_script_is_served() {
+    let app = test_app(false).await;
+    let (status, headers, body) = send(&app, get("/static/local.js", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+    assert!(body.contains("pwq-progress-v1"));
+}
+
+#[tokio::test]
+async fn signed_in_page_uses_the_server_tracker() {
+    let app = test_app(true).await;
+    let cookie = dev_session(&app).await;
+    let (_, _, body) = send(&app, get("/", Some(&cookie))).await;
+    assert!(!body.contains("check local"));
+    assert!(!body.contains("/static/local.js"));
 }
 
 #[tokio::test]

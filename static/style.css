@@ -176,3 +176,33 @@ h1, h2 { margin: 0; }
 
 .empty { padding: 24px; text-align: center; color: var(--muted); }
 .footer { margin-top: 28px; text-align: center; color: var(--muted); font-size: 13px; }
+
+/* Progress kept on the visitor's own device (no sign-in). */
+.progress-file {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 16px 18px; margin-bottom: 20px;
+}
+.progress-file h2 { font-size: 16px; margin-bottom: 4px; }
+.progress-file p { font-size: 14px; }
+.pf-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.pf-actions form { margin: 0; }
+.pf-actions [hidden] { display: none; }
+.check.local { cursor: pointer; }
+
+@media (max-width: 600px) {
+  main { padding-left: 12px; padding-right: 12px; }
+  .progress-file { flex-direction: column; align-items: stretch; }
+  .pf-actions { justify-content: stretch; }
+  .pf-actions > .button, .pf-actions form, .pf-actions form .button { flex: 1 1 auto; text-align: center; }
+  .stats { gap: 8px; }
+  .stat { padding: 12px; }
+  .stat-value { font-size: 22px; }
+  .heatmap-card { grid-column: 1 / -1; }
+  .pattern summary { grid-template-columns: auto 1fr; }
+  .pattern summary .pp { grid-column: 1 / -1; }
+  .filters { flex-direction: column; }
+  .q-row { flex-wrap: wrap; padding: 10px 12px; }
+  .q-main { flex: 1 1 calc(100% - 48px); }
+  .q-links { width: 100%; justify-content: flex-start; padding-left: 40px; }
+  .topbar { padding-left: 12px; padding-right: 12px; }
+}

@@ -2,12 +2,16 @@
 
 A small tracker for practising DSA **pattern by pattern**. It lists every question from the
 *DSA patterns Cheat Sheet* (190 questions across 16 patterns, each with its direct LeetCode / GFG
-links), and once you sign in with Google it lets you:
+links), and lets you:
 
 - tick questions off as solved (and untick them),
 - see progress for each pattern and overall,
 - keep a **daily streak** (current and longest) with a 12-week activity grid,
-- search questions and filter to solved / unsolved.
+- search questions (and, when signed in, filter to solved / unsolved).
+
+You don't have to sign in: without an account your progress is kept on your own device (see
+[Tracking without signing in](#tracking-without-signing-in)). Signing in with Google keeps it on the
+server instead, so it follows you to every device.
 
 **Stack:** Rust ([axum](https://github.com/tokio-rs/axum)) on the server, HTML rendered with
 [maud](https://maud.lambda.xyz/), [htmx](https://htmx.org/) for the interactivity (no frontend
@@ -93,6 +97,24 @@ lasting disk, so in production the app stores users, sessions and progress in Po
 | `DEFAULT_TIMEZONE` | `Asia/Kolkata` | Time zone for streak days until the browser reports its own. |
 | `DEV_LOGIN` | `false` | Local-only test login (see above). |
 
+## Tracking without signing in
+
+Visitors who aren't signed in can still tick questions off. `static/local.js` keeps their progress
+on their own device, and the server stores nothing for them:
+
+- Every tick is saved in the browser (`localStorage`), so it is still there next visit on that
+  computer or phone. Clearing the browser's site data removes it.
+- **Save progress file** writes `pattern-progress.json` to the device. In Chrome and Edge on a
+  computer you pick the file once and it is updated after every tick; **Reconnect** on a later
+  visit picks it up again (if the file is gone, the page says so and keeps the browser's copy).
+  Other browsers, including phone browsers, download a fresh copy each time.
+- **Open progress file** loads a saved file back. To move progress between a computer and a phone,
+  save the file on one, send it to yourself, and open it on the other.
+
+The file is plain JSON: `{"app": "pattern-wise-questions", "version": 1, "solved": {"<question id>":
+"YYYY-MM-DD"}}`. Unknown ids and bad dates are ignored when it is loaded. Streaks use the same
+rules as the server below.
+
 ## How progress and streaks work
 
 - Ticking a question stores it with the **local date** you ticked it on (your browser's time zone
@@ -126,7 +148,7 @@ api/app.rs     Vercel function entry point
   data.rs      loads data/questions.json
 migrations/    schema for sqlite/ and postgres/
 vercel.json    sends every path to the Vercel function
-static/        style.css and the vendored htmx.min.js (2.0.11)
+static/        style.css, local.js (no-sign-in tracker) and the vendored htmx.min.js (2.0.11)
 scripts/       sheet_to_json.py
 tests/         end-to-end route tests
 ```
@@ -141,6 +163,7 @@ tests/         end-to-end route tests
 | GET | `/auth/google/login` | Starts Google sign-in |
 | GET | `/auth/google/callback` | Google redirects back here |
 | POST | `/logout` | Signs out |
+| GET | `/static/local.js` | Tracker script for visitors who aren't signed in |
 | GET | `/healthz` | Health check |
 
 ## Development
