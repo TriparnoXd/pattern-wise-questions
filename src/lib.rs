@@ -109,7 +109,19 @@ pub async fn state_from_env() -> anyhow::Result<AppState> {
     let db_url = std::env::var("DATABASE_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "sqlite://tracker.db?mode=rwc".into());
+        .unwrap_or_else(|| {
+            if std::env::var_os("VERCEL").is_some() {
+                // Vercel's disk is read-only apart from /tmp, which is not kept
+                // between requests. This only lets the site load until a real
+                // Postgres database is connected.
+                tracing::warn!(
+                    "DATABASE_URL is not set: using a temporary SQLite file, progress will not be kept"
+                );
+                "sqlite:///tmp/tracker.db?mode=rwc".into()
+            } else {
+                "sqlite://tracker.db?mode=rwc".into()
+            }
+        });
     let db = connect_db(&db_url).await?;
     let questions = data::Questions::load()?;
     tracing::info!(
