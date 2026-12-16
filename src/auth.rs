@@ -52,7 +52,7 @@ impl FromRequestParts<AppState> for MaybeUser {
         let user = sqlx::query_as::<_, User>(
             "SELECT u.id, u.email, u.name, u.picture FROM sessions s
              JOIN users u ON u.id = s.user_id
-             WHERE s.token_hash = ? AND s.expires_at > ?",
+             WHERE s.token_hash = $1 AND s.expires_at > $2",
         )
         .bind(hash(&token))
         .bind(now())
@@ -292,7 +292,7 @@ async fn exchange_and_fetch(
 
 async fn upsert_user(state: &AppState, u: &GoogleUser) -> sqlx::Result<i64> {
     sqlx::query_scalar(
-        "INSERT INTO users (google_sub, email, name, picture, created_at) VALUES (?, ?, ?, ?, ?)
+        "INSERT INTO users (google_sub, email, name, picture, created_at) VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT(google_sub) DO UPDATE SET email = excluded.email, name = excluded.name, picture = excluded.picture
          RETURNING id",
     )
@@ -309,7 +309,7 @@ async fn start_session(state: &AppState, jar: CookieJar, user_id: i64) -> Respon
     let token = random_token();
     let max_age = SESSION_DAYS * 24 * 3600;
     let res =
-        sqlx::query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
+        sqlx::query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)")
             .bind(hash(&token))
             .bind(user_id)
             .bind(now() + max_age)
@@ -323,7 +323,7 @@ async fn start_session(state: &AppState, jar: CookieJar, user_id: i64) -> Respon
         );
     }
     // Housekeeping: drop expired sessions.
-    let _ = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
+    let _ = sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
         .bind(now())
         .execute(&state.db)
         .await;
@@ -354,7 +354,7 @@ pub async fn dev_login(State(state): State<AppState>, jar: CookieJar) -> Respons
 
 pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> Response {
     if let Some(c) = jar.get(SESSION_COOKIE) {
-        let _ = sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+        let _ = sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
             .bind(hash(c.value()))
             .execute(&state.db)
             .await;

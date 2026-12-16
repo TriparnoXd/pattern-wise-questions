@@ -94,7 +94,7 @@ pub async fn load_progress(
         });
     };
     let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT question_id, solved_on FROM solves WHERE user_id = ?")
+        sqlx::query_as("SELECT question_id, solved_on FROM solves WHERE user_id = $1")
             .bind(user.id)
             .fetch_all(&state.db)
             .await?;
@@ -201,14 +201,14 @@ pub async fn toggle(
     };
 
     let today = today_in(user_tz(&state, &jar));
-    let deleted = sqlx::query("DELETE FROM solves WHERE user_id = ? AND question_id = ?")
+    let deleted = sqlx::query("DELETE FROM solves WHERE user_id = $1 AND question_id = $2")
         .bind(user.id)
         .bind(&id)
         .execute(&state.db)
         .await;
     match deleted {
         Ok(r) if r.rows_affected() == 0 => {
-            let inserted = sqlx::query("INSERT INTO solves (user_id, question_id, solved_at, solved_on) VALUES (?, ?, ?, ?)")
+            let inserted = sqlx::query("INSERT INTO solves (user_id, question_id, solved_at, solved_on) VALUES ($1, $2, $3, $4)")
                 .bind(user.id)
                 .bind(&id)
                 .bind(now())

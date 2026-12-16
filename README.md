@@ -11,7 +11,8 @@ links), and once you sign in with Google it lets you:
 
 **Stack:** Rust ([axum](https://github.com/tokio-rs/axum)) on the server, HTML rendered with
 [maud](https://maud.lambda.xyz/), [htmx](https://htmx.org/) for the interactivity (no frontend
-build step), SQLite via [sqlx](https://github.com/launchbadge/sqlx), and Google sign-in with the
+build step), [sqlx](https://github.com/launchbadge/sqlx) with SQLite locally and Postgres in production,
+and Google sign-in with the
 OAuth 2.0 authorization-code flow + PKCE.
 
 ## Quick start
@@ -61,15 +62,34 @@ always `BASE_URL` + `/auth/google/callback`, and it must match the console exact
 
 Never commit `.env`; it's already in `.gitignore`.
 
+## Deploying on Vercel
+
+The app runs on Vercel's Rust runtime as a single function: `api/app.rs` serves the same axum
+router as the local server, and `vercel.json` sends every path to it. Vercel functions have no
+lasting disk, so in production the app stores users, sessions and progress in Postgres.
+
+1. **Import the repo:** in Vercel, *Add New → Project* and pick this GitHub repo. No build
+   settings are needed.
+2. **Add a database:** in the project, open *Storage → Create Database* (or *Marketplace*), pick
+   **Neon** (Postgres, free plan) and connect it to the project. This sets `DATABASE_URL`.
+   The tables are created automatically on first start.
+3. **Add the Google values:** in *Settings → Environment Variables*, add `GOOGLE_CLIENT_ID` and
+   `GOOGLE_CLIENT_SECRET`. Optionally set `BASE_URL` to your production URL; without it the app
+   uses the project's production domain (`https://<project>.vercel.app`).
+4. **Allow the Vercel URL in Google:** in the OAuth client, add `https://<project>.vercel.app` to
+   *Authorized JavaScript origins* and `https://<project>.vercel.app/auth/google/callback` to
+   *Authorized redirect URIs*.
+5. **Redeploy** (*Deployments → … → Redeploy*) so the new variables take effect.
+
 ## Configuration
 
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `GOOGLE_CLIENT_ID` | – | OAuth client ID. Sign-in is disabled until this and the secret are set. |
 | `GOOGLE_CLIENT_SECRET` | – | OAuth client secret. |
-| `BASE_URL` | `http://localhost:3000` | Public URL of the app. Cookies are marked `Secure` when it starts with `https://`. |
+| `BASE_URL` | `http://localhost:3000`, or `https://` + `VERCEL_PROJECT_PRODUCTION_URL` on Vercel | Public URL of the app. Cookies are marked `Secure` when it starts with `https://`. |
 | `BIND_ADDR` | `127.0.0.1:3000` | Listen address. If `PORT` is set (most hosts set it), the app listens on `0.0.0.0:$PORT` instead. |
-| `DATABASE_URL` | `sqlite://tracker.db?mode=rwc` | SQLite file. |
+| `DATABASE_URL` | `sqlite://tracker.db?mode=rwc` | `sqlite://…` for a local file, or `postgres://…` (for example Neon on Vercel). |
 | `DEFAULT_TIMEZONE` | `Asia/Kolkata` | Time zone for streak days until the browser reports its own. |
 | `DEV_LOGIN` | `false` | Local-only test login (see above). |
 
@@ -96,14 +116,16 @@ binary. To refresh them after the sheet changes:
 
 ```
 src/
-  main.rs      startup: config, database, server
-  lib.rs       config, shared state, routes
+  main.rs      local server
+  lib.rs       config, database, shared state, routes
+api/app.rs     Vercel function entry point
   auth.rs      Google OAuth (PKCE), sessions, sign-out, dev login
   tracker.rs   question list, solved toggle, stats
   streak.rs    streak maths (unit-tested)
   views.rs     HTML pages and fragments (maud + htmx attributes)
   data.rs      loads data/questions.json
-migrations/    SQLite schema
+migrations/    schema for sqlite/ and postgres/
+vercel.json    sends every path to the Vercel function
 static/        style.css and the vendored htmx.min.js (2.0.11)
 scripts/       sheet_to_json.py
 tests/         end-to-end route tests
@@ -126,6 +148,9 @@ tests/         end-to-end route tests
 ```bash
 cargo test     # streak unit tests + end-to-end route tests (in-memory SQLite, no Google needed)
 cargo clippy --all-targets
+
+# Run the route tests against Postgres instead (each test empties the tables):
+TEST_DATABASE_URL=postgres://user:pass@localhost/tracker_test cargo test --test app -- --test-threads=1
 ```
 
 ## Security notes

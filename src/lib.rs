@@ -10,8 +10,11 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
-use std::{str::FromStr, sync::Arc};
+use sqlx::{AnyPool, any::AnyPoolOptions};
+use std::{sync::Arc, time::Duration};
+
+/// The database pool. SQLite locally and in tests, Postgres in production (for example Neon on Vercel).
+pub type Db = AnyPool;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -26,7 +29,9 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        // On Vercel, fall back to the project's production domain.
         let base_url = var("BASE_URL")
+            .or_else(|| var("VERCEL_PROJECT_PRODUCTION_URL").map(|h| format!("https://{h}")))
             .unwrap_or_else(|| "http://localhost:3000".into())
             .trim_end_matches('/')
             .to_string();
@@ -63,24 +68,63 @@ impl Config {
 
 #[derive(Clone)]
 pub struct AppState {
-    pub db: SqlitePool,
+    pub db: Db,
     pub config: Arc<Config>,
     pub questions: Arc<data::Questions>,
     pub http: reqwest::Client,
 }
 
-pub async fn connect_db(url: &str) -> anyhow::Result<SqlitePool> {
-    let opts = SqliteConnectOptions::from_str(url)?
-        .create_if_missing(true)
-        .foreign_keys(true);
-    // A single in-memory database only exists on one connection.
+pub async fn connect_db(url: &str) -> anyhow::Result<Db> {
+    sqlx::any::install_default_drivers();
+    let is_sqlite = url.starts_with("sqlite:");
+    // A single in-memory SQLite database only exists on one connection.
     let max = if url.contains(":memory:") { 1 } else { 5 };
-    let pool = SqlitePoolOptions::new()
+    let pool = AnyPoolOptions::new()
         .max_connections(max)
-        .connect_with(opts)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(url)
         .await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
+    if is_sqlite {
+        sqlx::migrate!("./migrations/sqlite").run(&pool).await?;
+    } else {
+        sqlx::migrate!("./migrations/postgres").run(&pool).await?;
+    }
     Ok(pool)
+}
+
+/// Builds the app state from environment variables. Used by both the local
+/// server (src/main.rs) and the Vercel function (api/app.rs).
+pub async fn state_from_env() -> anyhow::Result<AppState> {
+    let config = Config::from_env()?;
+    if !config.google_configured() {
+        tracing::warn!(
+            "GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET not set: Google sign-in is disabled"
+        );
+    }
+    if config.dev_login {
+        tracing::warn!(
+            "DEV_LOGIN is on: anyone who can reach this server can sign in as the dev user"
+        );
+    }
+    let db_url = std::env::var("DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "sqlite://tracker.db?mode=rwc".into());
+    let db = connect_db(&db_url).await?;
+    let questions = data::Questions::load()?;
+    tracing::info!(
+        "loaded {} questions in {} patterns",
+        questions.total(),
+        questions.catalog.patterns.len()
+    );
+    Ok(AppState {
+        db,
+        config: Arc::new(config),
+        questions: Arc::new(questions),
+        http: reqwest::Client::builder()
+            .user_agent("pattern-wise-questions")
+            .build()?,
+    })
 }
 
 pub fn app(state: AppState) -> Router {

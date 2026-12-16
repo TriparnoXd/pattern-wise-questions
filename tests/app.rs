@@ -21,8 +21,21 @@ async fn test_app(dev_login: bool) -> Router {
         default_tz: chrono_tz::Asia::Kolkata,
         dev_login,
     };
+    // Set TEST_DATABASE_URL to a Postgres database to run these against Postgres
+    // (with --test-threads=1, since each test empties the tables).
+    let db = match std::env::var("TEST_DATABASE_URL") {
+        Ok(url) => {
+            let db = connect_db(&url).await.unwrap();
+            sqlx::query("TRUNCATE users, sessions, solves")
+                .execute(&db)
+                .await
+                .unwrap();
+            db
+        }
+        Err(_) => connect_db("sqlite::memory:").await.unwrap(),
+    };
     let state = AppState {
-        db: connect_db("sqlite::memory:").await.unwrap(),
+        db,
         config: Arc::new(config),
         questions: Arc::new(Questions::load().unwrap()),
         http: reqwest::Client::new(),
