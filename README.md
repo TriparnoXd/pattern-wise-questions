@@ -17,7 +17,7 @@ OAuth 2.0 authorization-code flow + PKCE.
 
 ## Quick start
 
-You need Rust 1.85 or newer (`rustup update`).
+You need Rust 1.92 or newer (`rustup update`).
 
 ```bash
 git clone https://github.com/TriparnoXd/pattern-wise-questions.git
